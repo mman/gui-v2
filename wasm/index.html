@@ -761,6 +761,43 @@
             await breathe();
         }
 
+        // How much is still available once the module has been compiled, which
+        // is the moment that actually matters: instantiate happens here, not on
+        // a clean page.
+        //
+        // The Axiom allows a single 299.9MB allocation from a clean page, yet a
+        // 256MB INITIAL_MEMORY build still dies at instantiate. The gap is what
+        // download and compile have already taken out of the same budget -- the
+        // module is 39.79MB of bytes before V8 generates any code for it, and
+        // 299.9 - 256 leaves less than that. So the ceiling worth knowing is
+        // this one, and it decides what INITIAL_MEMORY can safely be.
+        //
+        // Allocations here land immediately before the real instantiate, so each
+        // is released and the engine given a generous turn before moving on.
+        async function probeHeadroomAfterCompile() {
+            const PAGE = 65536;
+            const say = s => console.log(`[MemProbe] ${s}`);
+            const breathe = ms => new Promise(r => setTimeout(r, ms));
+            const results = [];
+            for (const sizeMb of [64, 96, 128, 160, 192, 224, 256]) {
+                const pages = Math.floor(sizeMb * 1048576 / PAGE);
+                let ok = false, held = null;
+                try {
+                    // Same shape the module declares, so this reflects what
+                    // instantiate will ask for rather than a friendlier variant.
+                    held = new WebAssembly.Memory({ initial: pages, maximum: 65536 });
+                    ok = true;
+                } catch (e) {
+                    ok = false;
+                } finally { held = null; await breathe(150); }
+                results.push(`${sizeMb}MB:${ok ? 'ok' : 'FAIL'}`);
+                if (!ok) break;   // nothing larger can succeed
+            }
+            say(`headroom after compile  ${results.join('  ')}`);
+            // Let the engine settle before the real instantiate follows.
+            await breathe(400);
+        }
+
         async function checkMemProbeEnabled() {
             try {
                 const response = await fetch('/memprobe', { method: 'HEAD', cache: 'no-cache' });
@@ -906,7 +943,8 @@
                 // and the probe creates and grows memories of its own: with the
                 // order reversed, the probe's allocations are counted as gui-v2's
                 // and the heap summary becomes meaningless.
-                if (await checkMemProbeEnabled() || searchParams.has('memprobe')) {
+                const memProbeEnabled = await checkMemProbeEnabled() || searchParams.has('memprobe');
+                if (memProbeEnabled) {
                     loadingBarText.textContent = 'Probing memory…';
                     await probeWasmMemoryCeiling();
                     loadingBarText.textContent = 'Downloading...';
@@ -959,6 +997,10 @@
                 wasmPreload.wasmBinary = null;
                 const compileMs = tCompileEnd - tCompileStart;
                 logPerf(`Compile: ${compileMs.toFixed(1)}ms`);
+
+                // Measured here, not on a clean page: this is what instantiate
+                // will actually be competing with.
+                if (memProbeEnabled) await probeHeadroomAfterCompile();
 
                 loadingBarText.textContent = 'Instantiating...';
 

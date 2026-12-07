@@ -43,7 +43,8 @@ CALL_SITES = [
         "                // and the probe creates and grows memories of its own: with the\n"
         "                // order reversed, the probe's allocations are counted as gui-v2's\n"
         "                // and the heap summary becomes meaningless.\n"
-        "                if (await checkMemProbeEnabled() || searchParams.has('memprobe')) {\n"
+        "                const memProbeEnabled = await checkMemProbeEnabled() || searchParams.has('memprobe');\n"
+        "                if (memProbeEnabled) {\n"
         "                    loadingBarText.textContent = 'Probing memory…';\n"
         "                    await probeWasmMemoryCeiling();\n"
         "                    loadingBarText.textContent = 'Downloading...';\n"
@@ -52,6 +53,15 @@ CALL_SITES = [
         "                const mem = observeWasmMemory(window.wasmDebugEnabled || searchParams.has('memdiag'));\n"
         "\n"
         "                const tInitStart = performance.now();",
+    ),
+    (
+        'headroom after compile',
+        "                logPerf(`Compile: ${compileMs.toFixed(1)}ms`);",
+        "                logPerf(`Compile: ${compileMs.toFixed(1)}ms`);\n"
+        "\n"
+        "                // Measured here, not on a clean page: this is what instantiate\n"
+        "                // will actually be competing with.\n"
+        "                if (memProbeEnabled) await probeHeadroomAfterCompile();",
     ),
     (
         'declared limits',
@@ -97,7 +107,8 @@ FUNCTIONS_ANCHOR = "        async function init()\n        {"
 
 
 HELPERS = ('wasmMemoryLimits', 'observeWasmMemory',
-           'probeWasmMemoryCeiling', 'checkMemProbeEnabled')
+           'probeWasmMemoryCeiling', 'probeHeadroomAfterCompile',
+           'checkMemProbeEnabled')
 
 
 def extract_functions(source: str) -> str:
