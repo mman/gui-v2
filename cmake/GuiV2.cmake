@@ -3,21 +3,36 @@ if("${CMAKE_SYSTEM_NAME}" STREQUAL "Emscripten")
         ${SOURCES}
     )
 
-    # EXPERIMENT (Axiom OOM, Help Scout #24199).
+    # Axiom OOM, Help Scout #24199.
     #
     # We set neither of these before, so Qt6WasmMacros.cmake supplied its
-    # fallbacks: INITIAL_MEMORY 50MB and MAXIMUM_MEMORY 4GB. Measured startup
-    # grows the heap 50 -> 60 -> 72 -> 86.4MB on a bench GX, and a wasm heap has
-    # to be one contiguous range: each grow allocates the new size while the old
-    # block is still mapped, so the last step needs 72 + 86.4MB at once. In a
-    # 32-bit single-process WebView sharing an address space with the MFD's own
-    # chart engine, that is a far harder ask than the 86.4MB total suggests.
+    # fallbacks: INITIAL_MEMORY 50MB and MAXIMUM_MEMORY 4GB. Startup then grows
+    # the heap 50 -> 60 -> 72 -> 86.4MB, and a wasm heap is one contiguous
+    # range, so every grow is a fresh allocation and a copy.
     #
-    # Claiming the block once, up front, while the address space is still clean
-    # tests that: if the failures stop, the problem was incremental growth into
-    # a fragmented space rather than the total. A/B with
-    # -DVENUS_WASM_INITIAL_MEMORY=50MB to get the old behaviour back.
-    set(VENUS_WASM_INITIAL_MEMORY "256MB" CACHE STRING
+    # Measured on an Axiom (Chrome 106 WebView, rk3288, 32-bit):
+    #
+    #   single allocation, clean page     299.9 MB
+    #   reachable by growing from 50MB    258.3 MB
+    #   still free after compile          160 MB ok, 192 MB fails
+    #
+    # Three things follow. Growth reaches 41.6MB less than one upfront request,
+    # so claiming the heap early is the right direction. The ceiling that
+    # matters is the one after compile, not on a clean page: instantiate
+    # competes with the module's own cost, and download plus compile spend
+    # 108-140MB of the budget for a 39.79MB module. And an earlier 256MB attempt
+    # failed at instantiate for exactly that reason -- 299.9 - 256 leaves less
+    # than the module's raw bytes.
+    #
+    # 128MB sits 41.6MB above the measured bench peak and 32MB below the
+    # measured wall, leaving room for a device under more load than the bench
+    # one. Growth still works above it if a larger system needs more.
+    #
+    # Note the declared maximum is not implicated: 4GB and maximum = initial
+    # both allocated 299.9MB, so lowering QT_WASM_MAXIMUM_MEMORY is not a fix.
+    #
+    # A/B with -DVENUS_WASM_INITIAL_MEMORY=50MB for the old behaviour.
+    set(VENUS_WASM_INITIAL_MEMORY "128MB" CACHE STRING
         "Emscripten INITIAL_MEMORY for the wasm build (Qt's own default is 50MB)")
     set_target_properties(${PROJECT_NAME} PROPERTIES
         QT_WASM_INITIAL_MEMORY "${VENUS_WASM_INITIAL_MEMORY}")
