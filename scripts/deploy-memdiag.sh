@@ -44,22 +44,45 @@ echo "ok (${VERSION})."
 echo "Making filesystem writable..."
 ${SSH} "root@${HOST}" "/opt/victronenergy/swupdate-scripts/remount-rw.sh"
 
-# Keep one backup; a second run must not overwrite the pristine copy with an
-# already-instrumented one.
-echo -n "Backing up current gui-v2 on the device... "
-${SSH} "root@${HOST}" "test -d ${TARGET}.orig || cp -a ${TARGET} ${TARGET}.orig"
-echo "at ${TARGET}.orig"
+# Back up to this machine, not to the device. A GX root filesystem runs at
+# 98-99% full with gui-v2 itself accounting for ~16MB, so copying the directory
+# aside on the device fills the disk instead of protecting anything.
+BACKUP="${HOME}/Developer/victronenergy/gx-gui-v2-backups/${HOST}-$(date +%Y%m%d-%H%M%S)"
+echo "Backing up current gui-v2 to ${BACKUP}..."
+mkdir -p "${BACKUP}"
+scp -P "${SSH_PORT}" -q -r "root@${HOST}:${TARGET}/*" "${BACKUP}/"
+
+# The shell is small enough to keep on the device too, which makes the common
+# rollback a one-liner that needs nothing from here.
+${SSH} "root@${HOST}" "cd ${TARGET} && { test -f index.html.orig || cp index.html index.html.orig; }"
+
+echo -n "Free space on the device before upload: "
+${SSH} "root@${HOST}" "df -h / | tail -n 1 | awk '{print \$4}'"
 
 echo "Uploading..."
 scp -P "${SSH_PORT}" -r "${FILES_DIR}/"* "root@${HOST}:${TARGET}/"
 
-echo -n "Verifying... "
+echo -n "Verifying instrumentation... "
 ${SSH} "root@${HOST}" "grep -q 'WASM Mem' ${TARGET}/index.html" \
     || { echo "index.html on the device has no instrumentation."; exit 1; }
 echo "ok."
 
+# A truncated wasm transfer leaves a shell that loads and a module that does
+# not, so check the payload rather than just the file size.
+echo -n "Verifying wasm integrity... "
+${SSH} "root@${HOST}" "cd ${TARGET} && test \"\$(gunzip -c venus-gui-v2.wasm.gz | sha256sum | cut -d' ' -f1)\" = \"\$(cut -d' ' -f1 venus-gui-v2.wasm.sha256)\"" \
+    || { echo "checksum mismatch; the upload is incomplete."; exit 1; }
+echo "ok."
+
+# The MFD app builds the Remote Console iframe URL itself, so ?memdiag cannot be
+# added from there. /debug is read from the server root, and nginx serves
+# /var/www/venus, so this one file turns the logging on for every load.
+echo -n "Enabling diagnostics via /debug... "
+${SSH} "root@${HOST}" "printf 'gui-v2 wasm diagnostics enabled\n' > /var/www/venus/debug"
+echo "ok."
+
 echo
-echo "Done. Load http://${HOST}/gui-v2/?memdiag for the full trace,"
-echo "or just http://${HOST}/gui-v2/ for the two summary lines."
-echo "To roll back: ssh -p ${SSH_PORT} root@${HOST} \\"
-echo "  '/opt/victronenergy/swupdate-scripts/remount-rw.sh && rm -rf ${TARGET} && mv ${TARGET}.orig ${TARGET}'"
+echo "Done. Every load now logs [WASM Mem]; no URL parameter needed."
+echo "Roll back the shell:  ssh -p ${SSH_PORT} root@${HOST} 'cd ${TARGET} && cp index.html.orig index.html'"
+echo "Roll back everything: scp -P ${SSH_PORT} -r ${BACKUP}/* root@${HOST}:${TARGET}/"
+echo "Turn diagnostics off: ssh -p ${SSH_PORT} root@${HOST} 'rm /var/www/venus/debug'"
