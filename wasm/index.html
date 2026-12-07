@@ -679,6 +679,97 @@
             };
         }
 
+        // Find the largest WebAssembly memory this browser will actually hand
+        // over, and log it. A 256MB INITIAL_MEMORY build dies on the Axiom at
+        // "WebAssembly.instantiate(): Out of memory: Cannot allocate Wasm memory
+        // for new instance" before any growth, so the ceiling is somewhere
+        // between 50MB and 256MB. Bisecting that by rebuilding for each
+        // candidate needs a person at the MFD for every round; this answers it
+        // in one load.
+        //
+        // The four shapes matter because they are not equivalent on a 32-bit
+        // engine. gui-v2 declares a 4GB maximum today -- Qt's
+        // QT_WASM_MAXIMUM_MEMORY default, which we never override -- and a
+        // 32-bit engine cannot reserve that. If the 4GB shape allocates less
+        // than the others, the declared maximum is itself part of the problem
+        // and lowering it is a fix on its own.
+        //
+        // This runs before the module is downloaded, so it measures a clean
+        // page rather than whatever is left after gui-v2 has loaded.
+        async function probeWasmMemoryCeiling() {
+            const PAGE = 65536;
+            const MAX_PAGES = 65536; // 4GB, the ceiling Qt declares
+            const mb = pages => (pages * PAGE / 1048576).toFixed(1);
+            const say = s => console.log(`[MemProbe] ${s}`);
+
+            // Allocations are real, so release each one and give the engine a
+            // turn before the next. Without the pause a still-mapped block from
+            // the previous attempt reports a false ceiling.
+            const breathe = () => new Promise(r => setTimeout(r, 60));
+            const tryOnce = async (make) => {
+                let held = null;
+                try { held = make(); return true; }
+                catch (e) { return false; }
+                finally { held = null; await breathe(); }
+            };
+
+            // Largest page count for which make() succeeds: probe upward in
+            // doublings first so the usual case costs a few tries, then bisect.
+            const bisect = async (make) => {
+                if (!await tryOnce(() => make(1))) return 0;
+                let lo = 1, hi = MAX_PAGES;
+                while (lo * 2 <= MAX_PAGES && await tryOnce(() => make(lo * 2))) lo *= 2;
+                hi = Math.min(hi, lo * 2);
+                while (lo + 1 < hi) {
+                    const mid = Math.floor((lo + hi) / 2);
+                    if (await tryOnce(() => make(mid))) lo = mid; else hi = mid;
+                }
+                return lo;
+            };
+
+            say(`start; UA ${navigator.userAgent.slice(0, 90)}`);
+            if (navigator.deviceMemory) say(`navigator.deviceMemory: ${navigator.deviceMemory} GB (coarse)`);
+            if (performance.memory) say(`JS heap limit: ${(performance.memory.jsHeapSizeLimit / 1048576).toFixed(0)} MB`);
+
+            const shapes = [
+                ['no declared maximum   ', n => new WebAssembly.Memory({ initial: n })],
+                ['maximum 4GB (gui-v2)  ', n => new WebAssembly.Memory({ initial: n, maximum: MAX_PAGES })],
+                ['maximum = initial     ', n => new WebAssembly.Memory({ initial: n, maximum: n })],
+                ['plain ArrayBuffer     ', n => new ArrayBuffer(n * PAGE)],
+            ];
+            for (const [label, make] of shapes) {
+                const pages = await bisect(make);
+                say(`${label} ${mb(pages)} MB (${pages} pages)`);
+            }
+
+            // Does growing in Emscripten-sized steps reach further than one
+            // upfront request? If so, the upfront claim is the wrong fix.
+            let grown = 0, why = '';
+            try {
+                const m = new WebAssembly.Memory({ initial: 800, maximum: MAX_PAGES });
+                grown = 800;
+                for (let i = 0; i < 200; i++) {
+                    const step = Math.max(1, Math.ceil(grown * 0.2));
+                    try { m.grow(step); grown += step; }
+                    catch (e) { why = String(e).slice(0, 70); break; }
+                    if (grown >= MAX_PAGES) { why = 'reached the 4GB cap'; break; }
+                    if (i % 4 === 3) await breathe();
+                }
+            } catch (e) { why = 'could not even allocate the initial 50MB: ' + e; }
+            say(`grown from 50MB       ${mb(grown)} MB (${grown} pages) ${why}`);
+            say('done');
+            await breathe();
+        }
+
+        async function checkMemProbeEnabled() {
+            try {
+                const response = await fetch('/memprobe', { method: 'HEAD', cache: 'no-cache' });
+                return response.status === 200;
+            } catch (e) {
+                return false;
+            }
+        }
+
         async function init()
         {
             const spinner = document.querySelector('#qtspinner');
@@ -804,6 +895,23 @@
                 // Memory diagnostics follow the /debug endpoint, and can also be
                 // turned on per-load with ?memdiag for devices where /debug is
                 // not reachable. Failed grows are logged either way.
+                // Opt-in through /memprobe rather than /debug: the probe
+                // allocates in earnest and takes a few seconds, so it should not
+                // ride along with ordinary debug logging. The MFD app builds the
+                // Remote Console URL itself, so a server-side flag is the only
+                // way to turn this on from a device where no URL can be typed.
+                //
+                // Runs before observeWasmMemory() installs its grow hook. The
+                // hook adopts the first memory it sees as the one to report on,
+                // and the probe creates and grows memories of its own: with the
+                // order reversed, the probe's allocations are counted as gui-v2's
+                // and the heap summary becomes meaningless.
+                if (await checkMemProbeEnabled() || searchParams.has('memprobe')) {
+                    loadingBarText.textContent = 'Probing memory…';
+                    await probeWasmMemoryCeiling();
+                    loadingBarText.textContent = 'Downloading...';
+                }
+
                 const mem = observeWasmMemory(window.wasmDebugEnabled || searchParams.has('memdiag'));
 
                 const tInitStart = performance.now();

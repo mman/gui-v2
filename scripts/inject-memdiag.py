@@ -32,6 +32,23 @@ CALL_SITES = [
         "                // Memory diagnostics follow the /debug endpoint, and can also be\n"
         "                // turned on per-load with ?memdiag for devices where /debug is\n"
         "                // not reachable. Failed grows are logged either way.\n"
+        "                // Opt-in through /memprobe rather than /debug: the probe\n"
+        "                // allocates in earnest and takes a few seconds, so it should not\n"
+        "                // ride along with ordinary debug logging. The MFD app builds the\n"
+        "                // Remote Console URL itself, so a server-side flag is the only\n"
+        "                // way to turn this on from a device where no URL can be typed.\n"
+        "                //\n"
+        "                // Runs before observeWasmMemory() installs its grow hook. The\n"
+        "                // hook adopts the first memory it sees as the one to report on,\n"
+        "                // and the probe creates and grows memories of its own: with the\n"
+        "                // order reversed, the probe's allocations are counted as gui-v2's\n"
+        "                // and the heap summary becomes meaningless.\n"
+        "                if (await checkMemProbeEnabled() || searchParams.has('memprobe')) {\n"
+        "                    loadingBarText.textContent = 'Probing memory…';\n"
+        "                    await probeWasmMemoryCeiling();\n"
+        "                    loadingBarText.textContent = 'Downloading...';\n"
+        "                }\n"
+        "\n"
         "                const mem = observeWasmMemory(window.wasmDebugEnabled || searchParams.has('memdiag'));\n"
         "\n"
         "                const tInitStart = performance.now();",
@@ -79,8 +96,12 @@ CALL_SITES = [
 FUNCTIONS_ANCHOR = "        async function init()\n        {"
 
 
+HELPERS = ('wasmMemoryLimits', 'observeWasmMemory',
+           'probeWasmMemoryCeiling', 'checkMemProbeEnabled')
+
+
 def extract_functions(source: str) -> str:
-    """Pull the two helpers out of the instrumented shell, in file order.
+    """Pull the helpers out of the instrumented shell, in file order.
 
     Scanned line by line rather than matched with a regex: these helpers run to
     well over a hundred lines, and a pattern spanning that much text is both
@@ -88,9 +109,11 @@ def extract_functions(source: str) -> str:
     """
     lines = source.splitlines(keepends=True)
     out = []
-    for name in ('wasmMemoryLimits', 'observeWasmMemory'):
-        signature = f'        function {name}('
-        start = next((i for i, line in enumerate(lines) if line.startswith(signature)), None)
+    for name in HELPERS:
+        # Some helpers are async, so accept either form of the signature.
+        signatures = (f'        function {name}(', f'        async function {name}(')
+        start = next((i for i, line in enumerate(lines)
+                      if line.startswith(signatures)), None)
         if start is None:
             sys.exit(f'error: could not find {name}() in the source shell')
         # Include the comment block above the signature, which carries the
