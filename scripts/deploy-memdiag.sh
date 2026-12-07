@@ -37,7 +37,8 @@ echo "ok."
 echo -n "Confirming Venus OS... "
 ${SSH} "root@${HOST}" "test -d /opt/victronenergy && test -d ${TARGET}" \
     || { echo "not a GX, or ${TARGET} is missing."; exit 1; }
-VERSION=$(${SSH} "root@${HOST}" "cat /opt/victronenergy/version 2>/dev/null | head -1")
+# BusyBox head needs -n 1; "head -1" is a GNU-ism and fails on the GX.
+VERSION=$(${SSH} "root@${HOST}" "head -n 1 /opt/victronenergy/version 2>/dev/null")
 echo "ok (${VERSION})."
 
 echo "Making filesystem writable..."
