@@ -3,6 +3,38 @@ if("${CMAKE_SYSTEM_NAME}" STREQUAL "Emscripten")
         ${SOURCES}
     )
 
+    # EXPERIMENT (Axiom OOM, Help Scout #24199).
+    #
+    # We set neither of these before, so Qt6WasmMacros.cmake supplied its
+    # fallbacks: INITIAL_MEMORY 50MB and MAXIMUM_MEMORY 4GB. Measured startup
+    # grows the heap 50 -> 60 -> 72 -> 86.4MB on a bench GX, and a wasm heap has
+    # to be one contiguous range: each grow allocates the new size while the old
+    # block is still mapped, so the last step needs 72 + 86.4MB at once. In a
+    # 32-bit single-process WebView sharing an address space with the MFD's own
+    # chart engine, that is a far harder ask than the 86.4MB total suggests.
+    #
+    # Claiming the block once, up front, while the address space is still clean
+    # tests that: if the failures stop, the problem was incremental growth into
+    # a fragmented space rather than the total. A/B with
+    # -DVENUS_WASM_INITIAL_MEMORY=50MB to get the old behaviour back.
+    set(VENUS_WASM_INITIAL_MEMORY "256MB" CACHE STRING
+        "Emscripten INITIAL_MEMORY for the wasm build (Qt's own default is 50MB)")
+    set_target_properties(${PROJECT_NAME} PROPERTIES
+        QT_WASM_INITIAL_MEMORY "${VENUS_WASM_INITIAL_MEMORY}")
+    message(STATUS "wasm INITIAL_MEMORY: ${VENUS_WASM_INITIAL_MEMORY}")
+
+    # MinSizeRel strips the name section, which is why the crash reports off the
+    # Axioms carry frames like "wasm-function[45421]" with nothing to map them
+    # to. --profiling-funcs keeps the names so a stack is readable. Indices are
+    # per-build, so this cannot decode logs captured from an earlier binary; it
+    # only helps for reproductions on this one.
+    option(VENUS_WASM_PROFILING_FUNCS
+        "Keep wasm function names so crash stacks symbolize" ON)
+    if(VENUS_WASM_PROFILING_FUNCS)
+        target_link_options(${PROJECT_NAME} PRIVATE "--profiling-funcs")
+        message(STATUS "wasm function names: kept (--profiling-funcs)")
+    endif()
+
     set_target_properties(${PROJECT_NAME} PROPERTIES LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/wasm/index.html")
     add_custom_target(WasmFiles SOURCES wasm/index.html)
     add_custom_command(
