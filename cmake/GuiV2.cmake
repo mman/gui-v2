@@ -3,6 +3,53 @@ if("${CMAKE_SYSTEM_NAME}" STREQUAL "Emscripten")
         ${SOURCES}
     )
 
+    # Axiom OOM, Help Scout #24199.
+    #
+    # We set neither of these before, so Qt6WasmMacros.cmake supplied its
+    # fallbacks: INITIAL_MEMORY 50MB and MAXIMUM_MEMORY 4GB. Startup then grows
+    # the heap 50 -> 60 -> 72 -> 86.4MB, and a wasm heap is one contiguous
+    # range, so every grow is a fresh allocation and a copy.
+    #
+    # Measured on an Axiom (Chrome 106 WebView, rk3288, 32-bit):
+    #
+    #   single allocation, clean page     299.9 MB
+    #   reachable by growing from 50MB    258.3 MB
+    #   still free after compile          160 MB ok, 192 MB fails
+    #
+    # Three things follow. Growth reaches 41.6MB less than one upfront request,
+    # so claiming the heap early is the right direction. The ceiling that
+    # matters is the one after compile, not on a clean page: instantiate
+    # competes with the module's own cost, and download plus compile spend
+    # 108-140MB of the budget for a 39.79MB module. And an earlier 256MB attempt
+    # failed at instantiate for exactly that reason -- 299.9 - 256 leaves less
+    # than the module's raw bytes.
+    #
+    # 128MB sits 41.6MB above the measured bench peak and 32MB below the
+    # measured wall, leaving room for a device under more load than the bench
+    # one. Growth still works above it if a larger system needs more.
+    #
+    # Note the declared maximum is not implicated: 4GB and maximum = initial
+    # both allocated 299.9MB, so lowering QT_WASM_MAXIMUM_MEMORY is not a fix.
+    #
+    # A/B with -DVENUS_WASM_INITIAL_MEMORY=50MB for the old behaviour.
+    set(VENUS_WASM_INITIAL_MEMORY "128MB" CACHE STRING
+        "Emscripten INITIAL_MEMORY for the wasm build (Qt's own default is 50MB)")
+    set_target_properties(${PROJECT_NAME} PROPERTIES
+        QT_WASM_INITIAL_MEMORY "${VENUS_WASM_INITIAL_MEMORY}")
+    message(STATUS "wasm INITIAL_MEMORY: ${VENUS_WASM_INITIAL_MEMORY}")
+
+    # MinSizeRel strips the name section, which is why the crash reports off the
+    # Axioms carry frames like "wasm-function[45421]" with nothing to map them
+    # to. --profiling-funcs keeps the names so a stack is readable. Indices are
+    # per-build, so this cannot decode logs captured from an earlier binary; it
+    # only helps for reproductions on this one.
+    option(VENUS_WASM_PROFILING_FUNCS
+        "Keep wasm function names so crash stacks symbolize" ON)
+    if(VENUS_WASM_PROFILING_FUNCS)
+        target_link_options(${PROJECT_NAME} PRIVATE "--profiling-funcs")
+        message(STATUS "wasm function names: kept (--profiling-funcs)")
+    endif()
+
     set_target_properties(${PROJECT_NAME} PROPERTIES LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/wasm/index.html")
     add_custom_target(WasmFiles SOURCES wasm/index.html)
     add_custom_command(

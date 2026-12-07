@@ -503,6 +503,310 @@
             requestAnimationFrame(frameGapCheck);
         }
 
+        // Read the declared memory limits out of the module's Memory section, so
+        // that the log states the ceiling the build was linked with. Qt sets
+        // INITIAL_MEMORY (default 50MB) and MAXIMUM_MEMORY (default 4GB) in
+        // Qt6WasmMacros.cmake; gui-v2 does not override either, so these move
+        // whenever QT_WASM_INITIAL_MEMORY / QT_WASM_MAXIMUM_MEMORY are set.
+        //
+        // Section 5 holds one entry: a flags byte, the initial page count, and,
+        // when flags & 1, the maximum. Returns null if the memory is imported
+        // rather than defined, which keeps this a diagnostic and not a tripwire.
+        function wasmMemoryLimits(bytes) {
+            try {
+                const u8 = new Uint8Array(bytes);
+                if (u8[0] !== 0x00 || u8[1] !== 0x61 || u8[2] !== 0x73 || u8[3] !== 0x6d) return null;
+                let i = 8;
+                const uleb = () => {
+                    let result = 0, shift = 0, byte;
+                    do {
+                        byte = u8[i++];
+                        result += (byte & 0x7f) * Math.pow(2, shift);
+                        shift += 7;
+                    } while (byte & 0x80);
+                    return result;
+                };
+                while (i < u8.length) {
+                    const id = u8[i++];
+                    const size = uleb();
+                    if (id === 5) {
+                        if (uleb() < 1) return null;
+                        const flags = uleb();
+                        const initial = uleb();
+                        return { initial, maximum: (flags & 1) ? uleb() : null };
+                    }
+                    i += size;
+                }
+            } catch (e) {
+                // Diagnostics only; a parse failure must not block startup.
+            }
+            return null;
+        }
+
+        // Track the WebAssembly heap over time.
+        //
+        // Growth failures are invisible in a stock build: Emscripten's
+        // growMemory() wraps wasmMemory.grow() in a bare `try { ... } catch (e) {}`,
+        // and _emscripten_resize_heap() retries four times with decreasing greed
+        // before returning false. malloc() then returns null and the first thing
+        // anyone sees is a Qt-level complaint such as "QImage: out of memory,
+        // returning null image" -- by which point the size that could not be
+        // satisfied is gone. Patching WebAssembly.Memory.prototype.grow records
+        // every attempt, so a load that dies of memory exhaustion leaves behind
+        // both the heap curve and the exact request that was refused.
+        //
+        // Failed grows and the one-line summary are always reported. A failed
+        // grow only happens when the load is already in trouble, and the summary
+        // is the number this instrumentation exists to collect: one line per
+        // load, which reaches the Diagnostic Console on a customer's MFD without
+        // anyone having to enable anything first. The per-grow trace, the phase
+        // samples and the poll are gated on `enabled`.
+        function observeWasmMemory(enabled) {
+            const PAGE_SIZE = 65536;
+            const POLL_MS = 2000;
+            const POLL_LIMIT_MS = 10 * 60 * 1000;
+            // Report JS-heap movement only once it is worth reading, so the poll
+            // does not narrate garbage collection.
+            const REPORT_DELTA = 4 * 1024 * 1024;
+
+            const mb = (bytes) => (bytes / (1024 * 1024)).toFixed(1);
+            const now = () => performance.now().toFixed(1);
+            const state = { memory: null, limits: null, peak: 0, grows: 0, failures: 0, lastJs: 0 };
+
+            const heapBytes = () => state.memory ? state.memory.buffer.byteLength : 0;
+
+            // Non-standard and Chromium-only, but the Axiom's WebView has it, and
+            // on a 32-bit single-process WebView the JS heap competes with the
+            // wasm heap for the same address space.
+            const jsHeap = () => {
+                const m = performance.memory;
+                return m ? ` (JS heap ${mb(m.usedJSHeapSize)}/${mb(m.jsHeapSizeLimit)} MB)` : '';
+            };
+
+            const proto = WebAssembly.Memory.prototype;
+            const originalGrow = proto.grow;
+            if (typeof originalGrow === 'function' && !proto.grow.venusMemoryDiagnostics) {
+                const patched = function (pages) {
+                    const before = this.buffer.byteLength;
+                    const asked = pages * PAGE_SIZE;
+                    try {
+                        const result = originalGrow.call(this, pages);
+                        const after = this.buffer.byteLength;
+                        // The first memory to grow is Qt's; the feature probe in
+                        // venus-html5-app allocates its own and never grows it.
+                        if (!state.memory) state.memory = this;
+                        if (this === state.memory) {
+                            state.grows++;
+                            if (after > state.peak) state.peak = after;
+                            if (enabled) {
+                                console.log(`[WASM Mem] grow #${state.grows} +${mb(asked)} MB: `
+                                    + `${mb(before)} -> ${mb(after)} MB${jsHeap()} [t=${now()}ms]`);
+                            }
+                        }
+                        return result;
+                    } catch (e) {
+                        state.failures++;
+                        console.error(`[WASM Mem] GROW FAILED #${state.failures} at ${mb(before)} MB: `
+                            + `asked +${mb(asked)} MB (${pages} pages) -> ${mb(before + asked)} MB`
+                            + `${jsHeap()} [t=${now()}ms]: ${e}`);
+                        // Rethrow so Emscripten's own retry logic is unchanged.
+                        throw e;
+                    }
+                };
+                patched.venusMemoryDiagnostics = true;
+                proto.grow = patched;
+            }
+
+            const sample = (label) => {
+                const bytes = heapBytes();
+                if (bytes > state.peak) state.peak = bytes;
+                if (enabled && bytes) {
+                    console.log(`[WASM Mem] ${label}: heap ${mb(bytes)} MB${jsHeap()} [t=${now()}ms]`);
+                }
+            };
+
+            const summary = (label) => {
+                const limits = state.limits
+                    ? `declared initial ${mb(state.limits.initial * PAGE_SIZE)} MB, `
+                      + `max ${state.limits.maximum === null
+                            ? 'unbounded'
+                            : mb(state.limits.maximum * PAGE_SIZE) + ' MB'}; `
+                    : '';
+                console.log(`[WASM Mem] Summary (${label}): ${limits}peak heap ${mb(state.peak)} MB `
+                    + `after ${state.grows} grow(s), ${state.failures} failure(s)${jsHeap()} [t=${now()}ms]`);
+            };
+
+            return {
+                // Called with the Memory exported by the instantiated module, so
+                // the heap can be read before anything has grown it.
+                attach: (exports) => {
+                    const memory = Object.values(exports).find(e => e instanceof WebAssembly.Memory);
+                    if (memory) state.memory = memory;
+                    sample('initial heap');
+                },
+                setLimits: (limits) => {
+                    state.limits = limits;
+                    if (enabled && limits) {
+                        console.log(`[WASM Mem] Module declares initial `
+                            + `${mb(limits.initial * PAGE_SIZE)} MB, maximum `
+                            + `${limits.maximum === null
+                                 ? 'unbounded'
+                                 : mb(limits.maximum * PAGE_SIZE) + ' MB'} [t=${now()}ms]`);
+                    }
+                },
+                sample,
+                summary,
+                // The interesting window outlasts startup: the swipe view pages
+                // load well after main() returns, and on the reported Axiom
+                // failures the abort came minutes later. Poll past both, then stop
+                // rather than leave a timer running for the life of the page.
+                startPolling: () => {
+                    if (!enabled) return;
+                    const started = performance.now();
+                    const timer = setInterval(() => {
+                        const m = performance.memory;
+                        const js = m ? m.usedJSHeapSize : 0;
+                        if (Math.abs(js - state.lastJs) >= REPORT_DELTA) {
+                            state.lastJs = js;
+                            console.log(`[WASM Mem] poll: heap ${mb(heapBytes())} MB${jsHeap()} [t=${now()}ms]`);
+                        }
+                        if (performance.now() - started > POLL_LIMIT_MS) {
+                            clearInterval(timer);
+                            summary('poll window ended');
+                        }
+                    }, POLL_MS);
+                },
+            };
+        }
+
+        // Find the largest WebAssembly memory this browser will actually hand
+        // over, and log it. A 256MB INITIAL_MEMORY build dies on the Axiom at
+        // "WebAssembly.instantiate(): Out of memory: Cannot allocate Wasm memory
+        // for new instance" before any growth, so the ceiling is somewhere
+        // between 50MB and 256MB. Bisecting that by rebuilding for each
+        // candidate needs a person at the MFD for every round; this answers it
+        // in one load.
+        //
+        // The four shapes matter because they are not equivalent on a 32-bit
+        // engine. gui-v2 declares a 4GB maximum today -- Qt's
+        // QT_WASM_MAXIMUM_MEMORY default, which we never override -- and a
+        // 32-bit engine cannot reserve that. If the 4GB shape allocates less
+        // than the others, the declared maximum is itself part of the problem
+        // and lowering it is a fix on its own.
+        //
+        // This runs before the module is downloaded, so it measures a clean
+        // page rather than whatever is left after gui-v2 has loaded.
+        async function probeWasmMemoryCeiling() {
+            const PAGE = 65536;
+            const MAX_PAGES = 65536; // 4GB, the ceiling Qt declares
+            const mb = pages => (pages * PAGE / 1048576).toFixed(1);
+            const say = s => console.log(`[MemProbe] ${s}`);
+
+            // Allocations are real, so release each one and give the engine a
+            // turn before the next. Without the pause a still-mapped block from
+            // the previous attempt reports a false ceiling.
+            const breathe = () => new Promise(r => setTimeout(r, 60));
+            const tryOnce = async (make) => {
+                let held = null;
+                try { held = make(); return true; }
+                catch (e) { return false; }
+                finally { held = null; await breathe(); }
+            };
+
+            // Largest page count for which make() succeeds: probe upward in
+            // doublings first so the usual case costs a few tries, then bisect.
+            const bisect = async (make) => {
+                if (!await tryOnce(() => make(1))) return 0;
+                let lo = 1, hi = MAX_PAGES;
+                while (lo * 2 <= MAX_PAGES && await tryOnce(() => make(lo * 2))) lo *= 2;
+                hi = Math.min(hi, lo * 2);
+                while (lo + 1 < hi) {
+                    const mid = Math.floor((lo + hi) / 2);
+                    if (await tryOnce(() => make(mid))) lo = mid; else hi = mid;
+                }
+                return lo;
+            };
+
+            say(`start; UA ${navigator.userAgent.slice(0, 90)}`);
+            if (navigator.deviceMemory) say(`navigator.deviceMemory: ${navigator.deviceMemory} GB (coarse)`);
+            if (performance.memory) say(`JS heap limit: ${(performance.memory.jsHeapSizeLimit / 1048576).toFixed(0)} MB`);
+
+            const shapes = [
+                ['no declared maximum   ', n => new WebAssembly.Memory({ initial: n })],
+                ['maximum 4GB (gui-v2)  ', n => new WebAssembly.Memory({ initial: n, maximum: MAX_PAGES })],
+                ['maximum = initial     ', n => new WebAssembly.Memory({ initial: n, maximum: n })],
+                ['plain ArrayBuffer     ', n => new ArrayBuffer(n * PAGE)],
+            ];
+            for (const [label, make] of shapes) {
+                const pages = await bisect(make);
+                say(`${label} ${mb(pages)} MB (${pages} pages)`);
+            }
+
+            // Does growing in Emscripten-sized steps reach further than one
+            // upfront request? If so, the upfront claim is the wrong fix.
+            let grown = 0, why = '';
+            try {
+                const m = new WebAssembly.Memory({ initial: 800, maximum: MAX_PAGES });
+                grown = 800;
+                for (let i = 0; i < 200; i++) {
+                    const step = Math.max(1, Math.ceil(grown * 0.2));
+                    try { m.grow(step); grown += step; }
+                    catch (e) { why = String(e).slice(0, 70); break; }
+                    if (grown >= MAX_PAGES) { why = 'reached the 4GB cap'; break; }
+                    if (i % 4 === 3) await breathe();
+                }
+            } catch (e) { why = 'could not even allocate the initial 50MB: ' + e; }
+            say(`grown from 50MB       ${mb(grown)} MB (${grown} pages) ${why}`);
+            say('done');
+            await breathe();
+        }
+
+        // How much is still available once the module has been compiled, which
+        // is the moment that actually matters: instantiate happens here, not on
+        // a clean page.
+        //
+        // The Axiom allows a single 299.9MB allocation from a clean page, yet a
+        // 256MB INITIAL_MEMORY build still dies at instantiate. The gap is what
+        // download and compile have already taken out of the same budget -- the
+        // module is 39.79MB of bytes before V8 generates any code for it, and
+        // 299.9 - 256 leaves less than that. So the ceiling worth knowing is
+        // this one, and it decides what INITIAL_MEMORY can safely be.
+        //
+        // Allocations here land immediately before the real instantiate, so each
+        // is released and the engine given a generous turn before moving on.
+        async function probeHeadroomAfterCompile() {
+            const PAGE = 65536;
+            const say = s => console.log(`[MemProbe] ${s}`);
+            const breathe = ms => new Promise(r => setTimeout(r, ms));
+            const results = [];
+            for (const sizeMb of [64, 96, 128, 160, 192, 224, 256]) {
+                const pages = Math.floor(sizeMb * 1048576 / PAGE);
+                let ok = false, held = null;
+                try {
+                    // Same shape the module declares, so this reflects what
+                    // instantiate will ask for rather than a friendlier variant.
+                    held = new WebAssembly.Memory({ initial: pages, maximum: 65536 });
+                    ok = true;
+                } catch (e) {
+                    ok = false;
+                } finally { held = null; await breathe(150); }
+                results.push(`${sizeMb}MB:${ok ? 'ok' : 'FAIL'}`);
+                if (!ok) break;   // nothing larger can succeed
+            }
+            say(`headroom after compile  ${results.join('  ')}`);
+            // Let the engine settle before the real instantiate follows.
+            await breathe(400);
+        }
+
+        async function checkMemProbeEnabled() {
+            try {
+                const response = await fetch('/memprobe', { method: 'HEAD', cache: 'no-cache' });
+                return response.status === 200;
+            } catch (e) {
+                return false;
+            }
+        }
+
         async function init()
         {
             const spinner = document.querySelector('#qtspinner');
@@ -624,6 +928,30 @@
                     try { performance.mark(name); } catch (e) {}
                 };
                 if (window.wasmDebugEnabled) observeMainThreadStalls();
+
+                // Memory diagnostics follow the /debug endpoint, and can also be
+                // turned on per-load with ?memdiag for devices where /debug is
+                // not reachable. Failed grows are logged either way.
+                // Opt-in through /memprobe rather than /debug: the probe
+                // allocates in earnest and takes a few seconds, so it should not
+                // ride along with ordinary debug logging. The MFD app builds the
+                // Remote Console URL itself, so a server-side flag is the only
+                // way to turn this on from a device where no URL can be typed.
+                //
+                // Runs before observeWasmMemory() installs its grow hook. The
+                // hook adopts the first memory it sees as the one to report on,
+                // and the probe creates and grows memories of its own: with the
+                // order reversed, the probe's allocations are counted as gui-v2's
+                // and the heap summary becomes meaningless.
+                const memProbeEnabled = await checkMemProbeEnabled() || searchParams.has('memprobe');
+                if (memProbeEnabled) {
+                    loadingBarText.textContent = 'Probing memory…';
+                    await probeWasmMemoryCeiling();
+                    loadingBarText.textContent = 'Downloading...';
+                }
+
+                const mem = observeWasmMemory(window.wasmDebugEnabled || searchParams.has('memdiag'));
+
                 const tInitStart = performance.now();
 
                 // Preload WASM with progress
@@ -650,6 +978,8 @@
                 const sizeInfo = wireSizeMB ? `${wireSizeMB} MB wire / ${wasmSizeMB} MB uncompressed` : `${wasmSizeMB} MB uncompressed`;
                 perfMark('wasm-download-end');
                 logPerf(`Download: ${downloadMs.toFixed(1)}ms (${sizeInfo})`);
+                // Read the limits before the source bytes are dropped below.
+                mem.setLimits(wasmMemoryLimits(wasmBinary));
 
                 loadingBar.width.baseVal.value = loadingBarContainer.width.baseVal.value;
                 loadingBarText.textContent = 'Compiling...';
@@ -667,6 +997,10 @@
                 wasmPreload.wasmBinary = null;
                 const compileMs = tCompileEnd - tCompileStart;
                 logPerf(`Compile: ${compileMs.toFixed(1)}ms`);
+
+                // Measured here, not on a clean page: this is what instantiate
+                // will actually be competing with.
+                if (memProbeEnabled) await probeHeadroomAfterCompile();
 
                 loadingBarText.textContent = 'Instantiating...';
 
@@ -706,6 +1040,7 @@
                             perfMark('wasm-instantiate-end');
                             const instantiateMs = tInstantiateEnd - tInstStart;
                             logPerf(`Instantiate: ${instantiateMs.toFixed(1)}ms`);
+                            mem.attach(instance.exports);
                             successCallback(instance, wasmModule);
                         }).catch(e => {
                             // Instantiation is where out-of-memory failures surface
@@ -726,6 +1061,7 @@
                             tRuntimeInitEnd = performance.now();
                             perfMark('wasm-runtime-initialized');
                             logPerf(`Emscripten runtime init: ${(tRuntimeInitEnd - tInstantiateEnd).toFixed(1)}ms`);
+                            mem.sample('Emscripten runtime initialized');
                             showUi(screen);
                         },
                         onExit: exitData =>
@@ -758,6 +1094,17 @@
                 if (window.wasmDebugEnabled) {
                     console.log(`[WASM Perf] Summary:\n` + perfLog.map(l => `  ${l}`).join('\n'));
                 }
+
+                // main() returning is not the end of the story: the QML scene,
+                // and the swipe view pages that the Axiom failures die inside,
+                // load after this point. Keep watching.
+                mem.sample('Qt main() returned');
+                mem.summary('Qt main() returned');
+                mem.startPolling();
+                // The peak at main() is not the peak that matters: the swipe view
+                // pages load well after it, and that is where the reported Axiom
+                // failures land. Report once more when that window has passed.
+                setTimeout(() => mem.summary('60s after start'), 60000);
 
             } catch (e) {
                 console.error(e);
